@@ -6,7 +6,7 @@ import math
 
 import numpy as np
 
-DEFAULT_FAILURE_COST_RATIO = 0.3
+DEFAULT_FAILURE_COST_RATIO = 0.5
 VALUE_LABEL = "value_label"
 REWARD_LABEL = "reward_label"
 TMAX_CLIP = "tmax-clip"
@@ -99,6 +99,6 @@ def add_normalization_args(parser) -> None:
                         help="tmax-clip: divide by Tmax and clip values; plus-c: divide by |minimum corpus return|")
     cost = parser.add_mutually_exclusive_group()
     cost.add_argument("--failure-cost-ratio", type=float,
-                      help="Raw failure penalty as a multiple of Tmax (default: 0.3 in both modes)")
+                      help=f"Raw failure penalty as a multiple of Tmax (default: {DEFAULT_FAILURE_COST_RATIO:g} in both modes)")
     cost.add_argument("--failure-cost", type=float,
                       help="Override the raw failure penalty in steps")

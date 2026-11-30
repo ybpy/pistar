@@ -237,8 +237,8 @@ python3 scripts/add_hdf5_value_labels.py \
 
 设 `T` 为本轨迹的末帧下标，`t` 从 0 开始，原始回报 `G=-(T-t)-C*failed`。两个脚本都支持：
 
-- `--normalization tmax-clip`（默认）：分母 `D=Tmax`，价值为 `clip(G/D, -1, 0)`，默认 `C=0.3*Tmax`。
-- `--normalization plus-c`：分母 `D=abs(min(G))`，最小回报取自全部输入，价值为 `G/D`，不裁剪，默认 `C=0.3*Tmax`。若最长轨迹失败，`D=Tmax-1+C`；若所有轨迹都只有一帧且原始回报均为零，则使用 `D=1`。
+- `--normalization tmax-clip`（默认）：分母 `D=Tmax`，价值为 `clip(G/D, -1, 0)`，默认 `C=0.5*Tmax`。
+- `--normalization plus-c`：分母 `D=abs(min(G))`，最小回报取自全部输入，价值为 `G/D`，不裁剪，默认 `C=0.5*Tmax`。若最长轨迹失败，`D=Tmax-1+C`；若所有轨迹都只有一帧且原始回报均为零，则使用 `D=1`。
 
 `reward_label` 的普通帧是 `-1/D`，成功末帧是 `0`，失败末帧是 `-C/D`。两种模式都写入相同字段，对比时使用两份数据副本。可通过 `--failure-cost` 或 `--failure-cost-ratio` 覆盖默认惩罚。计算优势时应使用对应版本训练的 VLM 和对应的奖励。
 
