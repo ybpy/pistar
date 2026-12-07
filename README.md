@@ -220,6 +220,14 @@ The merged dataset will be used for VLM value training, VLM advantage labeling, 
 
 ## VLM Training and Advantage Labeling
 
+For local LeRobot data, PiStar selects the reader using codebase_version in meta/info.json.
+Both v2.1 episode files and v3.0 shared Parquet/MP4 shards support value and reward labels,
+VLM training, advantage labeling, and policy loading. The merge command accepts
+v2.1 datasets together or v3.0 datasets together and writes the corresponding format.
+For v3.0, built-in validation splitting keeps whole episodes together.
+AgileX HDF5 keeps its HDF5 training and labeling commands.
+
+
 The VLM value model takes image observations and task text as input and outputs a value estimate for the current frame. During training, it uses `value_label` as supervision. During inference, it computes value for rollout frames, then combines it with `reward_label` to compute N-step advantage, and finally writes the result back to `adv_ind`.
 
 Before training, replace both labels on the merged dataset:

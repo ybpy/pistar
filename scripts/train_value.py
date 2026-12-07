@@ -717,6 +717,8 @@ def main():
         looks_like_agilex_hdf5_dirs,
     )
 
+    from openpi.training.lerobot_v3 import LeRobotV3Dataset, dataset_version
+
     raw_train = None
     raw_val = None
     val_data_config = data_config
@@ -725,6 +727,8 @@ def main():
             args.data_dir, default_prompt=args.default_prompt, filter_if_success=filter_if_success,
             camera_names=config.camera_names,
         )
+    elif len(args.data_dir) == 1 and dataset_version(args.data_dir[0]) == "3.0":
+        raw_train = _data_loader.create_torch_dataset(data_config, config.action_horizon, config)
     if args.val_interval > 0:
         if args.val_data_dir:
             val_data_config = build_value_data_config(
@@ -739,19 +743,23 @@ def main():
             else:
                 raw_val = _data_loader.create_torch_dataset(val_data_config, config.action_horizon, config)
         elif args.val_fraction > 0:
-            if raw_train is None:
-                raise ValueError("Automatic episode validation split requires AgileX HDF5; "
-                                 "provide --val_data_dir or explicitly set --val_fraction 0")
-            previous_split_path = Path(args.checkpoint_dir) / "validation_split.json"
-            validation_paths = None
-            if previous_split_path.exists():
-                previous = json.loads(previous_split_path.read_text())
-                known_paths = set(previous["train_episodes"]) | set(previous["val_episodes"])
-                current_paths = {str(ep["hdf5_path"].resolve()) for ep in raw_train.episodes}
-                if (previous.get("seed") == args.seed and previous.get("val_fraction") == args.val_fraction
-                        and current_paths <= known_paths):
-                    validation_paths = previous["val_episodes"]
-            raw_train, raw_val = raw_train.split_by_episode(args.val_fraction, args.seed, validation_paths)
+            if isinstance(raw_train, AgilexHdf5ValueDataset):
+                previous_split_path = Path(args.checkpoint_dir) / "validation_split.json"
+                validation_paths = None
+                if previous_split_path.exists():
+                    previous = json.loads(previous_split_path.read_text())
+                    known_paths = set(previous["train_episodes"]) | set(previous["val_episodes"])
+                    current_paths = {str(ep["hdf5_path"].resolve()) for ep in raw_train.episodes}
+                    if (previous.get("seed") == args.seed and previous.get("val_fraction") == args.val_fraction
+                            and current_paths <= known_paths):
+                        validation_paths = previous["val_episodes"]
+                raw_train, raw_val = raw_train.split_by_episode(args.val_fraction, args.seed, validation_paths)
+            else:
+                v3 = raw_train._dataset if isinstance(raw_train, _data_loader.TransformedDataset) else raw_train
+                if not isinstance(v3, LeRobotV3Dataset):
+                    raise ValueError("Provide --val_data_dir or explicitly set --val_fraction 0 for LeRobot v2.1")
+                train_ids, val_ids = v3.split_indices(args.val_fraction, args.seed)
+                raw_train, raw_val = torch.utils.data.Subset(raw_train, train_ids), torch.utils.data.Subset(raw_train, val_ids)
     else:
         logging.info(console.warn("val_interval<=0: validation disabled"))
 

@@ -1,5 +1,6 @@
 from collections.abc import Iterator, Sequence
 import logging
+from pathlib import Path
 import multiprocessing
 import os
 import typing
@@ -14,6 +15,7 @@ import torch
 
 import openpi.models.model as _model
 import openpi.training.config as _config
+from openpi.training.lerobot_v3 import LeRobotV3Dataset, dataset_version
 from openpi.training.droid_rlds_dataset import DroidRldsDataset
 import openpi.transforms as _transforms
 
@@ -159,6 +161,33 @@ class FakeDataset(Dataset):
         return self._num_samples
 
 
+class _LegacyColumnView:
+    """Return eager columns as expected by LeRobot v2.1 with datasets 4.x."""
+
+    def __init__(self, dataset):
+        self._table = dataset
+
+    def __len__(self):
+        return len(self._table)
+
+    def __getattr__(self, name):
+        return getattr(object.__getattribute__(self, "_table"), name)
+
+    def __getitem__(self, key):
+        value = self._table[key]
+        if isinstance(key, str) and type(value).__name__ == "Column":
+            return list(value)
+        return value
+
+    def select(self, *args, **kwargs):
+        return _LegacyColumnView(self._table.select(*args, **kwargs))
+
+
+class _LeRobotV21Dataset(lerobot_dataset.LeRobotDataset):
+    def load_hf_dataset(self):
+        return _LegacyColumnView(super().load_hf_dataset())
+
+
 def create_torch_dataset(
     data_config: _config.DataConfig, action_horizon: int, model_config: _model.BaseModelConfig
 ) -> Dataset:
@@ -178,8 +207,17 @@ def create_torch_dataset(
     if repo_id == "fake":
         return FakeDataset(model_config, num_samples=1024)
 
+    local_root = Path(repo_id).expanduser()
+    if dataset_version(local_root) == "3.0":
+        dataset = LeRobotV3Dataset(
+            local_root, action_keys=data_config.action_sequence_keys, action_horizon=action_horizon
+        )
+        if data_config.prompt_from_task:
+            return TransformedDataset(dataset, [_transforms.PromptFromLeRobotTask(dataset.meta.tasks)])
+        return dataset
+
     dataset_meta = lerobot_dataset.LeRobotDatasetMetadata(repo_id)
-    dataset = lerobot_dataset.LeRobotDataset(
+    dataset = _LeRobotV21Dataset(
         repo_id,
         delta_timestamps={
             key: [t / dataset_meta.fps for t in range(action_horizon)] for key in data_config.action_sequence_keys

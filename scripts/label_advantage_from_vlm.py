@@ -621,6 +621,7 @@ class PendingLabelRequest:
     pending_positions: np.ndarray
     future_positions: np.ndarray
     step_indices: np.ndarray
+    v3_writes: tuple[tuple[Path, np.ndarray, np.ndarray], ...] = ()
 
 
 class IndexedDataset:
@@ -926,6 +927,86 @@ def _build_pending_label_requests(
     return requests, sorted(selected_dataset_indices), total_rows, demo_rows, rollout_rows
 
 
+def _build_v3_label_requests(parquet_files, *, reward_col, human_col, lookahead):
+    """Group frames by episode before computing future indices or writing a mixed shard."""
+    grouped = {}
+    totals = 0
+    columns = list(dict.fromkeys(["episode_index", "frame_index", "index", reward_col,
+                                  *REWARD_COLUMN_CANDIDATES, human_col]))
+    for path in parquet_files:
+        frame = _read_parquet_columns(path, columns)
+        if not {"episode_index", "frame_index", "index"} <= set(frame.columns):
+            raise ValueError(f"{path}: missing LeRobot v3 frame index columns")
+        if not np.array_equal(_resolve_dataset_row_indices(frame, totals), np.arange(totals, totals + len(frame))):
+            raise ValueError(f"{path}: global indices are out of order")
+        totals += len(frame)
+        for key, local in frame.groupby("episode_index", sort=False).indices.items():
+            grouped.setdefault(int(key), []).append((path, local, frame.iloc[local]))
+
+    requests, selected = [], []
+    demos = rollouts = 0
+    for episode_id, shards in sorted(grouped.items()):
+        frame = pd.concat([table for _, _, table in shards], ignore_index=True)
+        order = np.argsort(_resolve_step_indices(frame), kind="stable")
+        episode = frame.iloc[order]
+        step_indices = _resolve_step_indices(episode)
+        if not np.array_equal(step_indices, np.arange(len(episode))):
+            raise ValueError(f"Episode {episode_id}: frame_index must be contiguous")
+        human = _extract_human_mask(episode, human_col)
+        if np.all(human):
+            demos += len(episode)
+            continue
+        column = _select_reward_column(episode, reward_col)
+        positions = np.arange(len(episode), dtype=np.int64)
+        destination = np.empty(len(episode), dtype=np.int64)
+        destination[order] = positions
+        writes, offset = [], 0
+        for path, local, part in shards:
+            writes.append((path, local, destination[offset:offset + len(part)]))
+            offset += len(part)
+        requests.append(PendingLabelRequest(
+            parquet_path=shards[0][0], episode_id=episode_id,
+            reward_labels=_series_to_scalar_float_array(episode[column], name=column),
+            human_mask=human, pending_positions=positions,
+            future_positions=np.minimum(positions + lookahead, len(positions) - 1),
+            step_indices=step_indices, v3_writes=tuple(writes),
+        ))
+        selected.extend(_resolve_dataset_row_indices(episode, 0).tolist())
+        rollouts += len(episode)
+    return requests, sorted(selected), totals, demos, rollouts
+
+
+def _write_v3_advantage(path, column, updates):
+    """Retain existing Arrow types and metadata for every unrelated column."""
+    import tempfile
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    table = pq.read_table(path)
+    index = table.schema.get_field_index(column)
+    if index == -1:
+        labels = ["none"] * len(table)
+        dtype = pa.string()
+    else:
+        dtype = table.schema.field(index).type
+        labels = [_to_scalar_str(v, name=column) for v in table[column].to_pylist()]
+    for position, value in updates:
+        labels[position] = value
+    if pa.types.is_list(dtype) or pa.types.is_large_list(dtype) or pa.types.is_fixed_size_list(dtype):
+        values = pa.array([[label] for label in labels], type=dtype)
+    else:
+        values = pa.array(labels, type=dtype)
+    output = table.append_column(column, values) if index == -1 else table.set_column(index, column, values)
+    with tempfile.NamedTemporaryFile(dir=path.parent, prefix=f".{path.name}.", delete=False) as stream:
+        temporary = Path(stream.name)
+    try:
+        pq.write_table(output, temporary)
+        temporary.chmod(path.stat().st_mode & 0o777)
+        temporary.replace(path)
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="Label advantage indicators using the VLM value model")
     parser.add_argument("--data_dir", type=str, nargs="+", required=True, help="LeRobot 数据集或 AgileX HDF5 根目录")
@@ -1004,7 +1085,11 @@ def main() -> None:
     if not parquet_files:
         raise ValueError(f"找不到 parquet 文件: {parquet_dir}")
 
-    pending_requests, selected_dataset_indices, total_rows, demo_rows, rollout_rows = _build_pending_label_requests(
+    from openpi.training.lerobot_v3 import dataset_version, read_v3_tasks
+
+    is_v3 = dataset_version(data_dir) == "3.0"
+    build_requests = _build_v3_label_requests if is_v3 else _build_pending_label_requests
+    pending_requests, selected_dataset_indices, total_rows, demo_rows, rollout_rows = build_requests(
         parquet_files,
         reward_col=args.reward_col,
         human_col=args.human_col,
@@ -1068,7 +1153,20 @@ def main() -> None:
 
     tasks_map: dict[int, str] | None = None
     tasks_file = data_dir / "meta" / "tasks.jsonl"
-    if tasks_file.exists():
+    if is_v3:
+        tasks_map = read_v3_tasks(data_dir)
+        from openpi.shared.value_cameras import CAMERA_DATA_KEYS
+
+        features = json.loads((data_dir / "meta/info.json").read_text())["features"]
+        for camera, attribute in (("head", "base_image_col"), ("left", "wrist_image_col"),
+                                  ("right", "right_wrist_image_col")):
+            if camera in names and not any(
+                key in features for key in _column_candidates(getattr(args, attribute))
+            ):
+                canonical = f"observation.images.{CAMERA_DATA_KEYS[camera]}"
+                if canonical in features:
+                    setattr(args, attribute, canonical)
+    elif tasks_file.exists():
         tasks_map = _load_tasks_map(data_dir)
 
     dataset = _build_inference_dataset(
@@ -1094,7 +1192,7 @@ def main() -> None:
     )
 
     advs_autonomous: list[np.ndarray] = []
-    advantage_cache: dict[Path, np.ndarray] = {}
+    advantage_cache: dict[int, np.ndarray] = {}
 
     pbar = tqdm(
         pending_requests,
@@ -1126,7 +1224,7 @@ def main() -> None:
                 future_value = 0.0
             advantages[i] = reward_sum + future_value - current_value
 
-        advantage_cache[request.parquet_path] = advantages
+        advantage_cache[request.episode_id] = advantages
 
         autonomous_mask = ~request.human_mask[request.pending_positions]
         if np.any(autonomous_mask):
@@ -1173,16 +1271,11 @@ def main() -> None:
     progress.sync_pbar_color(pbar)
     updated_positive = 0
     updated_negative = 0
+    v3_updates: dict[Path, list[tuple[int, str]]] = {}
     for request in pbar:
         progress.sync_pbar_color(pbar)
-        df = pd.read_parquet(request.parquet_path)
-        if args.adv_col in df.columns:
-            adv_labels = [_to_scalar_str(v, name=args.adv_col) for v in df[args.adv_col].tolist()]
-        else:
-            adv_labels = ["none"] * len(df)
-
         pending_human_mask = request.human_mask[request.pending_positions]
-        pending_advantages = advantage_cache[request.parquet_path]
+        pending_advantages = advantage_cache[request.episode_id]
         positive_mask = pending_human_mask.copy()
         if threshold is not None:
             positive_mask |= (~pending_human_mask) & (pending_advantages >= threshold)
@@ -1190,11 +1283,27 @@ def main() -> None:
         updated_positive += int(np.sum(positive_mask))
         updated_negative += len(positive_mask) - int(np.sum(positive_mask))
 
+        if request.v3_writes:
+            for shard, file_positions, episode_positions in request.v3_writes:
+                values = positive_mask[episode_positions]
+                v3_updates.setdefault(shard, []).extend(
+                    (int(pos), "positive" if value else "negative")
+                    for pos, value in zip(file_positions, values, strict=True)
+                )
+            continue
+
+        df = pd.read_parquet(request.parquet_path)
+        if args.adv_col in df.columns:
+            adv_labels = [_to_scalar_str(v, name=args.adv_col) for v in df[args.adv_col].tolist()]
+        else:
+            adv_labels = ["none"] * len(df)
         for row_pos, is_positive in zip(request.pending_positions.tolist(), positive_mask.tolist(), strict=True):
             adv_labels[int(row_pos)] = "positive" if bool(is_positive) else "negative"
-
         df[args.adv_col] = adv_labels
         df.to_parquet(request.parquet_path, index=False)
+
+    for shard, updates in v3_updates.items():
+        _write_v3_advantage(shard, args.adv_col, updates)
 
     info_path = data_dir / "meta" / "info.json"
     _update_info_json(
