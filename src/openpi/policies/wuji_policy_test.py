@@ -1,10 +1,15 @@
 import dataclasses
+import io
+import json
 from types import SimpleNamespace
 from unittest import mock
 
 from flax import nnx
 import jax
 import numpy as np
+from PIL import Image
+import pyarrow as pa
+import pyarrow.parquet as pq
 import pytest
 
 from openpi import transforms
@@ -141,7 +146,7 @@ def test_multidataset_fps_prompts_and_weights(monkeypatch):
         periods[repo_id] = delta_timestamps["action"][1]
         return [{"task_index": 0}] * (2 if repo_id == "a" else 8)
 
-    monkeypatch.setattr(data_loader.lerobot_dataset, "LeRobotDataset", make_dataset)
+    monkeypatch.setattr(data_loader, "_LeRobotV21Dataset", make_dataset)
     monkeypatch.setattr(
         data_loader.lerobot_dataset,
         "LeRobotDatasetMetadata",
@@ -162,6 +167,48 @@ def test_multidataset_fps_prompts_and_weights(monkeypatch):
     np.testing.assert_allclose(sampler.weights, [0.2] * 2 + [0.075] * 8)
     with pytest.raises(ValueError, match="sum to 1"):
         data_loader.lerobot_sampler(ds, dataclasses.replace(weighted, lerobot_datasets=data.lerobot_datasets[:1]))
+
+
+@pytest.mark.usefixtures("tokenizer")
+def test_wuji_v3_named_and_multiple_datasets(tmp_path, monkeypatch):
+    """Use real v3 Parquet columns through both the Tianji and multi-dataset paths."""
+    cfg = config.get_config("pi05_tianji_wuji_sweep_all61_15hz")
+    monkeypatch.setattr(data_loader, "HF_LEROBOT_HOME", tmp_path)
+    root = tmp_path / cfg.data.repo_id
+    (root / "meta/episodes").mkdir(parents=True)
+    (root / "data").mkdir()
+    cameras = ["observation.images." + key for key in ("stereo_right", "cam_left_wrist", "cam_right_wrist")]
+    info = {"codebase_version": "v3.0", "fps": 15, "features": {k: {"dtype": "image"} for k in cameras}}
+    (root / "meta/info.json").write_text(json.dumps(info), encoding="utf-8")
+    pq.write_table(pa.table({"task_index": [0], "task": ["sweep"]}), root / "meta/tasks.parquet")
+    episodes = pa.table(
+        {"episode_index": [0, 1], "dataset_from_index": [0, 2], "dataset_to_index": [2, 3], "length": [2, 1]}
+    )
+    pq.write_table(episodes, root / "meta/episodes/part.parquet")
+    buffer = io.BytesIO()
+    Image.new("RGB", (9, 8), (255, 0, 0)).save(buffer, format="PNG")
+    frames = pa.table(
+        {
+            "index": [0, 1, 2],
+            "episode_index": [0, 0, 1],
+            "task_index": [0, 0, 0],
+            "observation.state": [[0.0] * 54] * 3,
+            "action": [[v] * 54 for v in (1.0, 2.0, 3.0)],
+            **{key: [{"bytes": buffer.getvalue()}] * 3 for key in cameras},
+        }
+    )
+    pq.write_table(frames, root / "data/part.parquet")
+
+    data = cfg.data.create(tmp_path / "assets", cfg.model)
+    sources = (config.LeRobotDataset(cfg.data.repo_id), config.LeRobotDataset(str(root)))
+    for spec, idx in ((data, 0), (dataclasses.replace(data, lerobot_datasets=sources), 3)):
+        dataset = data_loader.create_torch_dataset(spec, cfg.model.action_horizon, cfg.model)
+        item = transforms.compose([*spec.repack_transforms.inputs, *spec.data_transforms.inputs])(dataset[idx])
+        assert item["prompt"] == "sweep"
+        assert item["actions"].shape == (50, 54)
+        assert np.all(item["actions"][0] == 1)
+        assert np.all(item["actions"][1:] == 2)  # Do not cross into the next episode.
+        assert all(image.shape == (8, 9, 3) for image in item["image"].values())
 
 
 def test_only_resized_projections_reinitialized(tmp_path, monkeypatch):

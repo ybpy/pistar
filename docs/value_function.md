@@ -222,18 +222,25 @@ loss = model.compute_loss(rng, observation, target_values, train=True)
 ### 步骤 1：添加价值标签
 
 ```bash
-python3 openpi/scripts/add_value_labels.py \
+python3 scripts/add_value_labels.py \
     --data_dir /public/home/wangsenbao_it/litianheng/lerobot_datasets/piper_plug_libero
 ```
 
-生成的 `value_label` 定义为：
+HDF5 可以一次传入多个数据目录或 train/val 的 JSONL 索引：
 
-$$
-value\_label = -(T - t) / T
-$$
+```bash
+python3 scripts/add_hdf5_value_labels.py \
+    --data_dir /path/to/episodes_train.jsonl /path/to/episodes_val.jsonl --dry-run
+```
 
-- 标签范围固定为 `[-1, 0]`
-- 当前训练脚本默认假设标签已经在这个范围内
+去掉 `--dry-run` 后，脚本原地替换 `value_label` 和 `reward_label`。把同一实验的全部数据一次传入，才能共享最长轨迹帧数 `Tmax`。成功或失败来自轨迹的明确结果；只有已知全部成功的示范数据才应使用 `--assume-success` 补齐缺失结果。独立分段训练请继续使用 `scripts/relabel_hdf5_segment_values.py`。
+
+设 `T` 为本轨迹的末帧下标，`t` 从 0 开始，原始回报 `G=-(T-t)-C*failed`。两个脚本都支持：
+
+- 默认使用 `--normalization plus-c --failure-cost-ratio 1.0`。原始失败惩罚为 `-Tmax`，分母 `D=abs(min(G))` 取自全部输入，所有回报均为零时取 `D=1`。价值为 `G/D`，不裁剪。若最长轨迹中有失败轨迹，默认 `D=2*Tmax-1`。
+- 仍可选择 `--normalization tmax-clip`，此时分母 `D=Tmax`，价值为 `clip(G/D, -1, 0)`。默认惩罚会使全部失败帧的价值变为 `-1`。复现旧默认值请使用 `--normalization tmax-clip --failure-cost-ratio 0.5`。
+
+`reward_label` 的普通帧是 `-1/D`，成功末帧是 `0`，失败末帧是 `-C/D`。两种模式都写入相同字段，对比时使用两份数据副本。可通过 `--failure-cost` 或 `--failure-cost-ratio` 覆盖默认惩罚。计算优势时应使用对应版本训练的 VLM 和对应的奖励。
 
 ### 步骤 2：仅训练集训练
 
@@ -255,7 +262,7 @@ python3 /public/home/wangsenbao_it/litianheng/openpi/scripts/train_value.py \
     --checkpoint_dir ./checkpoints/value_model \
     --batch_size 64 \
     --num_train_steps 10000 \
-    --val_interval 100 \
+    --val_interval 5000 \
     --load_pretrained
 ```
 
@@ -418,3 +425,56 @@ python scripts/label_advantage_from_vlm.py \
   --lookahead 50 \
   --batch_size 8
 ```
+
+
+## 1-3 camera value training and inference
+
+The value backbone shares the same SigLIP weights for each view. Camera selection
+adds no learned parameters. The input adapter now retains left and right wrist
+images independently, and cross-attention respects missing-view masks.
+
+Select cameras using `--camera_names` in both `scripts/train_value.py` and
+`scripts/label_advantage_from_vlm.py` (including its HDF5 multi-GPU mode):
+
+```bash
+# Add one of these to the existing value training/inference command:
+--camera_names head                 # one camera
+--camera_names head left            # two; unchanged default for legacy checkpoints
+--camera_names head right           # head plus right wrist
+--camera_names head left right      # three
+```
+
+Any 1-3 distinct names from `head`, `left`, `right` are accepted. Their order is
+canonicalized. `left` retains the historical model key `wrist_0_rgb`; `right` uses
+`right_wrist_0_rgb`. A selected missing stream is zero-filled with mask=False;
+no available selected images is an error. The legacy wrist-only-to-head fallback
+is retained when head is requested.
+
+Python configuration and input transformation:
+
+```python
+from openpi.models.value_model_config import ValueModelConfig
+from openpi.policies.value_policy import ValueInputs
+config = ValueModelConfig(camera_names=("head", "left", "right"))
+inputs = ValueInputs(camera_names=config.camera_names)
+# Inputs accept cam_high / cam_left_wrist / cam_right_wrist, or
+# image / wrist_image / right_wrist_image, with nested or flattened keys.
+```
+
+Training writes `value_camera_config.json` to the experiment directory and each
+saved step directory. Inference reads it automatically unless explicitly
+overridden with `--camera_names`; old checkpoints without it default to head+left.
+LeRobot inference can specify `--base_image_col`, `--wrist_image_col`, and
+`--right_wrist_image_col` for custom column names. The default right column when
+right is selected is `right_wrist_image`. Never substitute a copied wrist image
+for a real third camera unless the explicit legacy `--copy_wrist_to_right` option
+is intentional.
+
+Use a new checkpoint directory when changing camera layout. The input schema is
+recorded to prevent mixing different layouts in one training run or resumed
+HDF5 inference cache. Existing model weights remain loadable, but a two-view
+checkpoint has not been trained to use the additional right view; evaluate or
+fine-tune with the chosen layout before relying on its scores. Existing dataset
+labels and model checkpoints are not rewritten by this code change.
+
+Focused checks: `python -m pytest -q scripts/test_value_multicamera.py`.

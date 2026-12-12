@@ -101,11 +101,15 @@ class DataConfig:
     # If true, will use the LeRobot dataset task to define the prompt.
     prompt_from_task: bool = False
 
-    # Optional local LeRobot root. Use a stable repo_id for the normalization assets.
-    local_data_dir: str | None = None
+    # A single LeRobot root, or one or more AgileX HDF5 roots for value training.
+    local_data_dir: str | tuple[str, ...] | None = None
     # Multiple recordings share one asset ID and one set of normalization statistics.
     lerobot_datasets: Sequence[LeRobotDataset] = ()
     multi_dataset_mode: Literal["concat", "weighted"] = "concat"
+    # Prompt used when AgileX meta.json instruction is missing / "default".
+    agilex_default_prompt: str | None = None
+    # If set, only keep AgileX episodes whose meta.json if_success is in this set.
+    agilex_filter_if_success: tuple[str, ...] | None = None
 
     # Only used for RLDS data loader (ie currently only used for DROID).
     rlds_data_dir: str | None = None

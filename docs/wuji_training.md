@@ -1,6 +1,6 @@
 # 天机双臂与 Wuji 灵巧手训练
 
-在仓库根目录按 [环境安装说明](../README.md#base-environment-setup) 准备 PiStar 训练环境。这里使用 JAX 训练入口和 LeRobot v2.1 数据。数据映射、机械臂差分和权重迁移参考 [wuji-openpi 的 be6b325 版本](https://github.com/wuji-technology/wuji-openpi/tree/be6b32540546fb4fdd274f5cc86a7f9a67148a4c)，并接入 PiStar 的任务文本和优势标签。
+在仓库根目录按 [环境安装说明](../README.md#base-environment-setup) 准备 PiStar 训练环境。JAX 训练入口支持本地 LeRobot v2.1 和 v3.0 数据。数据映射、机械臂差分和权重迁移参考 [wuji-openpi 的 be6b325 版本](https://github.com/wuji-technology/wuji-openpi/tree/be6b32540546fb4fdd274f5cc86a7f9a67148a4c)，并接入 PiStar 的任务文本和优势标签。
 
 ## 运行 15 Hz Sweep 案例
 
@@ -39,7 +39,7 @@ python scripts/train.py "$CONFIG" --exp-name sweep_15hz_run1
 | `pi05_wuji_multi_54d` | 100 | π0.5 微调，双臂取相对当前状态的差值，手指保留绝对目标 |
 | `pi05_star_wuji_multi_54d` | 100 | 同样的动作处理，额外使用 `adv_ind` 和 PiStar 训练时的标签丢弃 |
 
-后两项默认读取 `$HF_LEROBOT_HOME/wuji`。如需合并多个采集批次，在 `config.py` 的 `_wuji_config` 中替换 `base_config`。各批次独立读取帧率和任务表，共用一套归一化统计量。
+后两项默认读取 `$HF_LEROBOT_HOME/wuji`。如需联合训练多个采集批次，在 `config.py` 的 `_wuji_config` 中替换 `base_config`。加载器按各批次 `meta/info.json` 的 `codebase_version` 选择读取方式，支持同时使用 v2.1 和 v3.0 本地数据。各批次独立读取帧率和任务表，共用一套归一化统计量。
 
 ```python
 base_config=DataConfig(

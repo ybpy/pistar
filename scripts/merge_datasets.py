@@ -342,6 +342,20 @@ def main() -> None:
     if not sources:
         raise ValueError("No sources provided.")
 
+    from openpi.training.lerobot_v3 import dataset_version
+
+    formats = [dataset_version(path) for path in sources]
+    if "3.0" in formats:
+        if any(version != "3.0" for version in formats):
+            raise ValueError("Merge sources using the same format: v2.1 or v3.0")
+        from openpi.training.merge_lerobot_v3 import merge_v3
+
+        episodes, frames = merge_v3(
+            sources, output_root, overwrite=args.overwrite, chunks_size=args.chunks_size, fps=args.fps
+        )
+        print(f"Done. LeRobot v3.0: {episodes} episodes, {frames} frames at {output_root}")
+        return
+
     if output_root.exists():
         if args.overwrite:
             shutil.rmtree(output_root)
