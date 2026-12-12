@@ -213,8 +213,10 @@ python scripts/add_value_labels.py --data_dir /path/to/lerobot_datasets/libero_m
 
 `Tmax` 是划分训练集和验证集之前所有输入轨迹的最大帧数。`T` 是本条轨迹的末帧下标，`t` 从 0 开始。原始回报 `G=-(T-t)-C*failed`。
 
-- 默认 `--normalization tmax-clip`：`value_label=clip(G/Tmax, -1, 0)`，默认 `C=0.5*Tmax`。
-- `--normalization plus-c`：`value_label=G/abs(min(G))`，最小回报取自全部输入，不裁剪，默认 `C=0.5*Tmax`。若最长轨迹失败，分母为 `Tmax-1+C`。
+默认参数为 `--normalization plus-c --failure-cost-ratio 1.0`。失败末帧的原始惩罚为 `-Tmax`，归一化后的奖励为 `-Tmax/D`。
+
+- `plus-c` 使用全部输入的最小回报计算分母 `D=abs(min(G))`，所有回报均为零时取 `D=1`。`value_label=G/D`，不裁剪。若最长轨迹中有失败轨迹，默认分母为 `2*Tmax-1`。
+- `tmax-clip` 使用 `D=Tmax`，`value_label=clip(G/D, -1, 0)`。在新默认惩罚下，失败轨迹的所有帧都会被裁剪到 `-1`。复现旧默认值请显式传入 `--normalization tmax-clip --failure-cost-ratio 0.5`。
 
 LeRobot 和 HDF5 脚本都支持这两个选项；奖励使用同一个分母。用 `--failure-cost` 指定绝对惩罚，或用 `--failure-cost-ratio` 指定相对 `Tmax` 的倍数。两列原地更新；对比时使用两份数据副本，或先用 `--dry-run` 查看分母。计算优势时使用对应版本训练的 VLM。
 

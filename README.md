@@ -238,8 +238,12 @@ python scripts/add_value_labels.py --data_dir /path/to/lerobot_datasets/libero_m
 
 `Tmax` is the longest episode in frames across all supplied data, before the train/validation split. Let `G = -(T-t) - C * failed` be the raw return, with frame `t` and last frame `T` both zero-based.
 
-- `--normalization tmax-clip` (default): `value_label = clip(G / Tmax, -1, 0)`, with `C = 0.5 * Tmax` by default. Non-terminal rewards are `-1 / Tmax`; the terminal reward is `0` for success and `-0.5` by default for failure.
-- `--normalization plus-c`: `value_label = G / abs(min(G))` with no clipping and `C = 0.5 * Tmax` by default. The minimum is taken over the whole corpus. If the longest episode fails, the divisor is `Tmax - 1 + C`. The rewards use that same divisor.
+The default is `--normalization plus-c --failure-cost-ratio 1.0`. The raw terminal penalty is `-Tmax`, so even the first frame of the longest success has a higher target than any failure frame.
+
+- `plus-c` uses `value_label = G / D` without clipping. The divisor `D = abs(min(G))` is computed over all supplied episodes and falls back to 1 if all returns are zero. If a longest episode fails, the default divisor is `2 * Tmax - 1`.
+- `tmax-clip` uses `D = Tmax` and `value_label = clip(G / D, -1, 0)`. With the new default penalty all failure frames clip to `-1`. To reproduce the previous defaults, pass `--normalization tmax-clip --failure-cost-ratio 0.5`.
+
+In both modes, `reward_label` is `-1 / D` on non-terminal frames, `0` on success and `-C / D` on failure at the terminal frame.
 
 Both the LeRobot script above and `scripts/add_hdf5_value_labels.py` accept these modes. Use `--failure-cost` for an absolute penalty or `--failure-cost-ratio` for a multiple of `Tmax`. Each run replaces `value_label` and `reward_label`; use separate dataset copies to compare modes, and use `--dry-run` to inspect the divisor before writing. Use a VLM checkpoint trained with the same labels when computing advantages.
 

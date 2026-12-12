@@ -6,11 +6,12 @@ import math
 
 import numpy as np
 
-DEFAULT_FAILURE_COST_RATIO = 0.5
+DEFAULT_FAILURE_COST_RATIO = 1.0
 VALUE_LABEL = "value_label"
 REWARD_LABEL = "reward_label"
 TMAX_CLIP = "tmax-clip"
 PLUS_C = "plus-c"
+DEFAULT_NORMALIZATION = PLUS_C
 METHODS = {TMAX_CLIP: "recap_tmax_clipped_v1", PLUS_C: "recap_global_return_min_v1"}
 FULL_FRAME_REWARD_METHODS = frozenset(METHODS.values())
 
@@ -37,7 +38,7 @@ class RecapLabelScale:
     normalization: str
 
     @classmethod
-    def from_episodes(cls, episodes: Iterable[tuple[int, bool]], *, normalization: str = TMAX_CLIP,
+    def from_episodes(cls, episodes: Iterable[tuple[int, bool]], *, normalization: str = DEFAULT_NORMALIZATION,
                       failure_cost_ratio: float | None = None, failure_cost: float | None = None):
         episodes = list(episodes)
         if not episodes or any(length <= 0 for length, _ in episodes):
@@ -61,8 +62,10 @@ class RecapLabelScale:
 
     @classmethod
     def from_lengths(cls, lengths: Iterable[int], failure_cost_ratio: float = DEFAULT_FAILURE_COST_RATIO):
-        """Fit the clipped mode, whose divisor needs only the episode lengths."""
-        return cls.from_episodes(((length, True) for length in lengths), failure_cost_ratio=failure_cost_ratio)
+        """Fit the clipped mode from lengths alone. Use from_episodes for outcome-dependent plus-c."""
+        return cls.from_episodes(
+            ((length, True) for length in lengths), normalization=TMAX_CLIP, failure_cost_ratio=failure_cost_ratio
+        )
 
     @property
     def formula(self) -> str:
@@ -95,8 +98,9 @@ class RecapLabelScale:
 
 
 def add_normalization_args(parser) -> None:
-    parser.add_argument("--normalization", choices=tuple(METHODS), default=TMAX_CLIP,
-                        help="tmax-clip: divide by Tmax and clip values; plus-c: divide by |minimum corpus return|")
+    parser.add_argument("--normalization", choices=tuple(METHODS), default=DEFAULT_NORMALIZATION,
+                        help="Normalization (default: %(default)s). plus-c divides by |minimum corpus return|. "
+                             "tmax-clip divides by Tmax and clips values.")
     cost = parser.add_mutually_exclusive_group()
     cost.add_argument("--failure-cost-ratio", type=float,
                       help=f"Raw failure penalty as a multiple of Tmax (default: {DEFAULT_FAILURE_COST_RATIO:g} in both modes)")
