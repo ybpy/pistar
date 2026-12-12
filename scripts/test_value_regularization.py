@@ -91,7 +91,14 @@ def test_full_parameter_filter_includes_embedding_and_preserves_freeze_options()
         ValueModelConfig(dropout_rate=1.0)
 
 
-def test_cli_defaults_enable_requested_training_settings(monkeypatch):
+@pytest.mark.parametrize(
+    ("extra_args", "val_fraction", "val_interval"),
+    [
+        ([], 0.01, 5000),
+        (["--val_fraction", "0.1", "--val_interval", "1000"], 0.1, 1000),
+    ],
+)
+def test_cli_training_defaults_and_validation_overrides(monkeypatch, extra_args, val_fraction, val_interval):
     import sys
     import scripts.train_value as train
     import argparse
@@ -106,14 +113,16 @@ def test_cli_defaults_enable_requested_training_settings(monkeypatch):
         captured.update(vars(parsed))
         raise ParsedDefaults
 
-    monkeypatch.setattr(sys, "argv", ["train_value.py", "--data_dir", "/data", "--checkpoint_dir", "/checkpoints"])
+    monkeypatch.setattr(
+        sys, "argv", ["train_value.py", "--data_dir", "/data", "--checkpoint_dir", "/checkpoints", *extra_args]
+    )
     monkeypatch.setattr(argparse.ArgumentParser, "parse_args", capture)
     with pytest.raises(ParsedDefaults):
         train.main()
     assert captured["freeze_mode"] == "none"
     assert captured["dropout_rate"] == 0.1
-    assert captured["val_fraction"] == 0.1
-    assert captured["val_interval"] == 1000
+    assert captured["val_fraction"] == val_fraction
+    assert captured["val_interval"] == val_interval
     assert captured["peak_lr"] == 5e-6
     assert captured["decay_lr"] == 5e-7
 

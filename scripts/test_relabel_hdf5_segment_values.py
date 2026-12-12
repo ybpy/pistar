@@ -1,6 +1,5 @@
 """Checks for inclusive segment bounds and preservation of unrelated HDF5 data."""
 import json
-from pathlib import Path
 import tempfile
 from unittest.mock import patch
 import h5py
@@ -35,7 +34,7 @@ def test_backup_and_write_leave_images_actions_and_status_unchanged(tmp_path):
     root = tmp_path/'self_produced'/'sort_product'
     path = root/'260728_v1'/'episode_0'/'episode.hdf5'
     path.parent.mkdir(parents=True)
-    annotation = Path(str(path.parent).replace('/self_produced/','/self_produced_label/'))/'episode.json'
+    annotation = tmp_path/'self_produced_label'/'sort_product'/'260728_v1'/'episode_0'/'episode.json'
     annotation.parent.mkdir(parents=True)
     annotation.write_text(json.dumps({'episode_file':str(path),'segments':make_segments()}))
     original = -(12-np.arange(12,dtype=np.float32))/12

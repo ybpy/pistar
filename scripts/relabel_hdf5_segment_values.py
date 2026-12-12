@@ -82,7 +82,7 @@ def episode_files(root: Path):
 
 def describe(path: Path) -> tuple[dict, np.ndarray, np.ndarray]:
     path.resolve().relative_to(ROOT.resolve())
-    annotation = Path(str(path.parent).replace('/self_produced/', '/self_produced_label/', 1)) / 'episode.json'
+    annotation = Path(path.parent.as_posix().replace('/self_produced/', '/self_produced_label/', 1)) / 'episode.json'
     source = annotation.read_bytes()
     document = json.loads(source)
     referenced = document.get('episode_file')
