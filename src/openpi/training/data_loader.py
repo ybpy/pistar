@@ -2,12 +2,12 @@ from collections.abc import Iterator, Sequence
 import logging
 import multiprocessing
 import os
+import pathlib
 import typing
 from typing import Literal, Protocol, SupportsIndex, TypeVar
 
 import jax
 import jax.numpy as jnp
-import openpi.shared.hf_datasets_compat  # noqa: F401
 import lerobot.common.datasets.lerobot_dataset as lerobot_dataset
 import numpy as np
 import torch
@@ -158,6 +158,13 @@ def create_torch_dataset(
     data_config: _config.DataConfig, action_horizon: int, model_config: _model.BaseModelConfig
 ) -> Dataset:
     """Create a dataset for training."""
+    if data_config.lerobot_datasets:
+        if data_config.local_data_dir is not None:
+            raise ValueError("Use either lerobot_datasets or local_data_dir")
+        return torch.utils.data.ConcatDataset(
+            [_create_lerobot_dataset(ds.repo_id, data_config, action_horizon) for ds in data_config.lerobot_datasets]
+        )
+
     if data_config.local_data_dir is not None:
         local_dir = data_config.local_data_dir
         if not os.path.exists(local_dir):
@@ -170,7 +177,15 @@ def create_torch_dataset(
         raise ValueError("Repo ID is not set. Cannot create dataset.")
     if repo_id == "fake":
         return FakeDataset(model_config, num_samples=1024)
+    return _create_lerobot_dataset(repo_id, data_config, action_horizon)
 
+
+def _create_lerobot_dataset(repo_id: str, data_config: _config.DataConfig, action_horizon: int) -> Dataset:
+    path = pathlib.Path(repo_id).expanduser()
+    if path.is_dir():
+        repo_id = str(path.resolve())
+    elif path.is_absolute():
+        raise FileNotFoundError(f"LeRobot dataset does not exist: {path}")
     dataset_meta = lerobot_dataset.LeRobotDatasetMetadata(repo_id)
     dataset = lerobot_dataset.LeRobotDataset(
         repo_id,
@@ -186,6 +201,27 @@ def create_torch_dataset(
         dataset = TransformedDataset(dataset, [_transforms.PromptFromLeRobotTask(dataset_meta.tasks)])
 
     return dataset
+
+
+def lerobot_sampler(dataset: Dataset, data_config: _config.DataConfig, *, seed: int = 0):
+    """Use the same per-collection probabilities for normalization and training."""
+    if not data_config.lerobot_datasets or data_config.multi_dataset_mode == "concat":
+        return None
+    if data_config.multi_dataset_mode != "weighted":
+        raise ValueError(f"Unknown multi_dataset_mode: {data_config.multi_dataset_mode}")
+    weights = np.asarray([ds.weight for ds in data_config.lerobot_datasets], dtype=np.float64)
+    if np.any(weights < 0) or not np.isclose(weights.sum(), 1.0):
+        raise ValueError("LeRobot dataset weights must be nonnegative and sum to 1")
+    lengths = np.asarray([len(ds) for ds in dataset.datasets])
+    if np.any(lengths == 0):
+        raise ValueError("Cannot sample from an empty LeRobot dataset")
+    # Each weight applies to a whole dataset, regardless of its number of frames.
+    return torch.utils.data.WeightedRandomSampler(
+        np.repeat(weights / lengths, lengths),
+        num_samples=len(dataset),
+        replacement=True,
+        generator=torch.Generator().manual_seed(seed),
+    )
 
 
 def create_rlds_dataset(
@@ -337,14 +373,16 @@ def create_torch_data_loader(
         seed: The seed to use for shuffling the data.
     """
     dataset = create_torch_dataset(data_config, action_horizon, model_config)
+    sampler = lerobot_sampler(dataset, data_config, seed=seed)
     dataset = transform_dataset(dataset, data_config, skip_norm_stats=skip_norm_stats)
 
     # Use TorchDataLoader for both frameworks
     # For PyTorch DDP, create DistributedSampler and divide batch size by world size
     # For JAX, divide by process count
-    sampler = None
     if framework == "pytorch":
         if torch.distributed.is_initialized():
+            if sampler is not None:
+                raise ValueError("Weighted LeRobot sampling requires JAX or single-process PyTorch")
             sampler = torch.utils.data.distributed.DistributedSampler(
                 dataset,
                 num_replicas=torch.distributed.get_world_size(),

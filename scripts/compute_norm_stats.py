@@ -32,6 +32,7 @@ def create_torch_dataloader(
     if data_config.repo_id is None:
         raise ValueError("Data config must have a repo_id")
     dataset = _data_loader.create_torch_dataset(data_config, action_horizon, model_config)
+    sampler = _data_loader.lerobot_sampler(dataset, data_config)
     dataset = _data_loader.TransformedDataset(
         dataset,
         [
@@ -51,7 +52,8 @@ def create_torch_dataloader(
         dataset,
         local_batch_size=batch_size,
         num_workers=num_workers,
-        shuffle=shuffle,
+        shuffle=shuffle and sampler is None,
+        sampler=sampler,
         num_batches=num_batches,
     )
     return data_loader, num_batches

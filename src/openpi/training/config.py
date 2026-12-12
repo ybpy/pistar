@@ -22,6 +22,7 @@ import openpi.policies.droid_policy as droid_policy
 import openpi.policies.libero_policy as libero_policy
 import openpi.policies.piper_policy as piper_policy
 import openpi.policies.realman_teleop_policy as realman_teleop_policy
+import openpi.policies.wuji_policy as wuji_policy
 import openpi.shared.download as _download
 import openpi.shared.normalize as _normalize
 import openpi.training.droid_rlds_dataset as droid_rlds_dataset
@@ -64,6 +65,14 @@ class AssetsConfig:
 
 
 @dataclasses.dataclass(frozen=True)
+class LeRobotDataset:
+    """One LeRobot recording collection, with its own FPS and task table."""
+
+    repo_id: str
+    weight: float = 1.0
+
+
+@dataclasses.dataclass(frozen=True)
 class DataConfig:
     # LeRobot repo id. If None, fake data will be created.
     repo_id: str | None = None
@@ -91,6 +100,12 @@ class DataConfig:
 
     # If true, will use the LeRobot dataset task to define the prompt.
     prompt_from_task: bool = False
+
+    # Optional local LeRobot root. Use a stable repo_id for the normalization assets.
+    local_data_dir: str | None = None
+    # Multiple recordings share one asset ID and one set of normalization statistics.
+    lerobot_datasets: Sequence[LeRobotDataset] = ()
+    multi_dataset_mode: Literal["concat", "weighted"] = "concat"
 
     # Only used for RLDS data loader (ie currently only used for DROID).
     rlds_data_dir: str | None = None
@@ -281,6 +296,44 @@ class LeRobotAlohaDataConfig(DataConfigFactory):
             data_transforms=data_transforms,
             model_transforms=model_transforms,
             action_sequence_keys=self.action_sequence_keys,
+        )
+
+
+@dataclasses.dataclass(frozen=True)
+class LeRobotWujiDataConfig(DataConfigFactory):
+    """Wuji joint-space control, in left-arm, left-hand, right-arm, right-hand order."""
+
+    repo_id: str = "wuji"
+    base_config: tyro.conf.Suppress[DataConfig | None] = DataConfig(prompt_from_task=True)
+    arm_mode: wuji_policy.ArmMode = "dual"
+    arm_dof: int = 7
+    hand_dof: int = 20
+    extra_delta_transform: bool = True
+    adv_ind_dropout: bool = True
+
+    @override
+    def create(self, assets_dirs: pathlib.Path, model_config: _model.BaseModelConfig) -> DataConfig:
+        sides = wuji_policy.active_sides(self.arm_mode)
+        dim = len(sides) * (self.arm_dof + self.hand_dof)
+        if self.arm_dof <= 0 or self.hand_dof <= 0 or model_config.action_dim != dim:
+            raise ValueError(f"Invalid Wuji layout: {self.arm_mode} requires action_dim={dim} and positive DOFs")
+        if not isinstance(model_config, pi0_config.Pi0Config):
+            raise ValueError("Wuji requires a Pi0 or Pi0.5 config")
+
+        data_transforms = _transforms.Group(
+            inputs=[wuji_policy.WujiInputs(action_dim=dim, arm_mode=self.arm_mode)],
+        )
+        if self.extra_delta_transform:
+            # Only the arms are relative to the observed state. Fingers stay absolute.
+            mask = _transforms.make_bool_mask(self.arm_dof, -self.hand_dof) * len(sides)
+            data_transforms = data_transforms.push(inputs=[_transforms.DeltaActions(mask)])
+        model_transforms = ModelTransformFactory(adv_ind_dropout=self.adv_ind_dropout)(model_config)
+        return dataclasses.replace(
+            self.create_base_config(assets_dirs, model_config),
+            action_sequence_keys=("action",),
+            repack_transforms=_transforms.Group(inputs=[wuji_policy.RepackWuji(self.arm_mode, model_config.pistar)]),
+            data_transforms=data_transforms,
+            model_transforms=model_transforms,
         )
 
 
@@ -798,8 +851,66 @@ class TrainConfig:
             raise ValueError("Cannot resume and overwrite at the same time.")
 
 
+# Base checkpoint for the Wuji training examples. May also point to a local params directory.
+BASE_PARAMS = "gs://openpi-assets/checkpoints/pi05_base/params"
+
+
+def _wuji_config(name: str, *, pistar: bool = False) -> TrainConfig:
+    """Use the same dataset settings for Wuji SFT and advantage-conditioned training."""
+    data = LeRobotWujiDataConfig(
+        # Leave empty for HF_LEROBOT_HOME/wuji. See docs/wuji_training.md for multiple roots.
+        base_config=DataConfig(prompt_from_task=True, lerobot_datasets=(), multi_dataset_mode="concat"),
+    )
+    dim = len(wuji_policy.active_sides(data.arm_mode)) * (data.arm_dof + data.hand_dof)
+    model = pi0_config.Pi0Config(pi05=True, pistar=pistar, action_dim=dim, action_horizon=100, max_token_len=256)
+    return TrainConfig(
+        name=name,
+        project_name="pistar",
+        model=model,
+        data=data,
+        weight_loader=weight_loaders.PartialCheckpointWeightLoader(params_path=BASE_PARAMS),
+        num_train_steps=30_000,
+        batch_size=64,
+        lr_schedule=_optimizer.CosineDecaySchedule(
+            warmup_steps=1_000, peak_lr=5e-5, decay_steps=30_000, decay_lr=5e-6
+        ),
+    )
+
+
 # Use `get_config` if you need to get a config by name in your code.
 _CONFIGS = [
+    # Tianji + Wuji Hand, 15 Hz. Keep the recorded action targets unchanged.
+    TrainConfig(
+        name="pi05_tianji_wuji_sweep_all61_15hz",
+        model=pi0_config.Pi0Config(
+            pi05=True,
+            action_dim=54,
+            action_horizon=50,
+            max_token_len=256,
+            dtype="bfloat16",
+            paligemma_variant="gemma_2b",
+            action_expert_variant="gemma_300m",
+            discrete_state_input=True,
+        ),
+        data=LeRobotWujiDataConfig(
+            repo_id="tianji_wuji_sweep_all61_15hz",
+            base_config=DataConfig(prompt_from_task=True),
+            extra_delta_transform=False,
+        ),
+        weight_loader=weight_loaders.PartialCheckpointWeightLoader(
+            params_path=BASE_PARAMS,
+            skip_on_mismatch_regex=".*(action_in_proj|action_out_proj|state_proj).*",
+        ),
+        freeze_filter=nnx.Nothing(),
+        batch_size=128,
+        fsdp_devices=4,
+        num_workers=8,
+        num_train_steps=2976,
+        ema_decay=0.9801,
+        seed=42,
+    ),
+    _wuji_config("pi05_wuji_multi_54d"),
+    _wuji_config("pi05_star_wuji_multi_54d", pistar=True),
     #
     # Inference Aloha configs.
     #

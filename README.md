@@ -1,5 +1,7 @@
 # Usage of PiStar
 
+For Tianji + Wuji Hand training, see the [54-DOF training guide (中文)](docs/wuji_training.md).
+
 ## Base Environment Setup
 
 Using uv to manage virtual environment.

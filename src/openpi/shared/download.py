@@ -48,7 +48,7 @@ def maybe_download(url: str, *, force_download: bool = False, **kwargs) -> pathl
     parsed = urllib.parse.urlparse(url)
 
     # Short circuit if this is a local path.
-    if parsed.scheme == "":
+    if parsed.scheme == "" or pathlib.Path(url).is_absolute():
         path = pathlib.Path(url)
         if not path.exists():
             raise FileNotFoundError(f"File not found at {url}")

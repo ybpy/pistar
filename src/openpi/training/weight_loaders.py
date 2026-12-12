@@ -296,6 +296,22 @@ class CheckpointWeightLoader(WeightLoader):
         return _merge_params(loaded_params, params, missing_regex=".*lora.*", log_prefix="Checkpoint")
 
 
+@dataclasses.dataclass(frozen=True)
+class PartialCheckpointWeightLoader(WeightLoader):
+    """Reuse matching weights and initialize resized joint projections in train.py."""
+
+    params_path: str
+    skip_on_mismatch_regex: str = ".*(action_in_proj|action_out_proj|state_proj).*"
+
+    def load(self, params: at.Params) -> at.Params:
+        loaded = _model.restore_params(download.maybe_download(self.params_path), restore_type=np.ndarray)
+        return _merge_params(
+            loaded,
+            params,
+            missing_regex=".*lora.*",
+            skip_on_mismatch_regex=self.skip_on_mismatch_regex,
+            log_prefix="Partial checkpoint",
+        )
 
 
 @dataclasses.dataclass(frozen=True)
@@ -391,6 +407,7 @@ def _merge_params(
     params: at.Params,
     *,
     missing_regex: str,
+    skip_on_mismatch_regex: str | None = None,
     log_prefix: str | None = None,
 ) -> at.Params:
     """Merges the loaded parameters with the reference parameters.
@@ -399,12 +416,14 @@ def _merge_params(
         loaded_params: The parameters to merge.
         params: The reference parameters.
         missing_regex: A regex pattern for all missing keys that should be merged from the reference parameters.
+        skip_on_mismatch_regex: If set, allow shape changes only for matching parameters.
 
     Returns:
         A new dictionary with the merged parameters.
     """
     flat_ref = flax.traverse_util.flatten_dict(params, sep="/")
     flat_loaded = flax.traverse_util.flatten_dict(loaded_params, sep="/")
+    skip_pattern = re.compile(skip_on_mismatch_regex) if skip_on_mismatch_regex is not None else None
 
     # First, take all weights that are a subset of the reference weights.
     result = {}
@@ -416,6 +435,12 @@ def _merge_params(
             loaded_keys.add(k)
             ref_v = flat_ref[k]
             if hasattr(v, "shape") and hasattr(ref_v, "shape") and v.shape != ref_v.shape:
+                if skip_pattern is not None:
+                    if not skip_pattern.fullmatch(k):
+                        raise ValueError(f"Shape mismatch at {k}: expected {ref_v.shape}, got {v.shape}")
+                    # train.py validates and removes these placeholders before merging
+                    # into the freshly initialized model.
+                    result[k] = ref_v
                 shape_mismatch.append((k, getattr(v, "shape", None), getattr(ref_v, "shape", None)))
                 continue
             if v.dtype != ref_v.dtype:
