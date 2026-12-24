@@ -253,6 +253,8 @@ python scripts/label_advantage_from_vlm.py \
   --batch_size 8
 ```
 
+失败轨迹的最后 N 个推理步一律标为 negative，包括这段时间内的人工接管帧。N 与前瞻长度 lookahead 一致。其他人工接管帧仍为 positive。按全部非接管帧计算正标签名额，从排除失败末段后的候选帧中按优势由高到低选取，保留原始优势值。
+
 
 
 ## VLM 打标后继续训练 PiStar

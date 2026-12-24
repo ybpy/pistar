@@ -126,11 +126,27 @@ def episode_advantages(values: np.ndarray, rewards: np.ndarray, lookahead: int) 
     return out
 
 
-def rank_advantages(scores: np.ndarray, intervention: np.ndarray, top_percent: float = 30.0) -> np.ndarray:
-    """Keep every intervention and an exact rounded top share of all other frames.
+def failure_tail_mask(length: int, success: object, lookahead: int) -> np.ndarray:
+    """Return the positions with no lookahead endpoint in a failed episode."""
+    if lookahead < 1 or length < 0:
+        raise ValueError("Expected a positive lookahead and a nonnegative episode length")
+    mask = np.zeros(length, dtype=bool)
+    if not parse_success(success):
+        mask[-lookahead:] = True
+    return mask
 
-    Pass the entire cohort in a stable recording/frame order. Equal scores are
-    resolved by input order, including ties at the cutoff.
+
+def rank_advantages(
+    scores: np.ndarray,
+    intervention: np.ndarray,
+    top_percent: float = 30.0,
+    *,
+    forced_negative: np.ndarray | None = None,
+) -> np.ndarray:
+    """Rank across the cohort with an optional hard exclusion mask.
+
+    Compute the rounded quota before dropping failed tails. Never backfill from
+    excluded frames, even if the quota exceeds the number of candidates.
     """
     scores = np.asarray(scores)
     intervention = np.asarray(intervention)
@@ -138,9 +154,14 @@ def rank_advantages(scores: np.ndarray, intervention: np.ndarray, top_percent: f
         raise ValueError("Expected scores and a matching boolean intervention vector")
     if not np.isfinite(scores).all() or not 0 <= top_percent <= 100:
         raise ValueError("Expected finite scores and a percentage between 0 and 100")
-    pool = np.flatnonzero(~intervention)
-    take = math.floor(len(pool) * top_percent / 100 + 0.5)
+    if forced_negative is None:
+        forced_negative = np.zeros_like(intervention)
+    forced_negative = np.asarray(forced_negative)
+    if forced_negative.shape != scores.shape or forced_negative.dtype != np.bool_:
+        raise ValueError("Expected a matching boolean forced-negative vector")
+    take = math.floor(np.count_nonzero(~intervention) * top_percent / 100 + 0.5)
+    pool = np.flatnonzero(~intervention & ~forced_negative)
     ranked = np.argsort(-scores[pool].astype(np.float64), kind="stable")
-    positive = intervention.copy()
+    positive = intervention & ~forced_negative
     positive[pool[ranked[:take]]] = True
     return positive

@@ -1,8 +1,8 @@
 """Label adv_ind on AgileX HDF5 using the VLM value model and pi0.5 frame stride.
 
-Early date folders are marked intervention=1 and adv_ind=positive.
-Frames at and after a takeover start are already intervention=1 and are also
-written positive. Other kept frames are scored with
+Early dates and takeovers default to positive. The last N inference steps
+of a failed episode always get negative, including takeover steps.
+Other kept frames are scored with
 A_t = sum(r[t:t+N]) + V_{t+N} - V_t on the subsampled sequence.
 """
 
@@ -13,7 +13,7 @@ import os
 os.environ.setdefault("XLA_PYTHON_CLIENT_PREALLOCATE", "false")
 os.environ.setdefault("XLA_PYTHON_CLIENT_ALLOCATOR", "platform")
 
-import json
+import functools
 import logging
 import math
 import multiprocessing
@@ -36,6 +36,10 @@ from openpi.training.agilex_hdf5_value_dataset import (
     scan_episode_folders,
 )
 from openpi.training.recap_labels import FULL_FRAME_REWARD_METHODS
+from openpi.training.recap_labels import episode_advantages
+from openpi.training.recap_labels import failure_tail_mask
+from openpi.training.recap_labels import parse_success
+from openpi.training.recap_labels import rank_advantages
 
 LOG = logging.getLogger("openpi")
 EARLY_DATASETS = frozenset({
@@ -96,24 +100,37 @@ def _write_strings(handle: h5py.File, name: str, values: np.ndarray) -> None:
     handle.create_dataset(name, data=np.asarray(values, dtype=STRING_DTYPE))
 
 
-def _write_positive_episode(folder: str) -> dict:
+def _episode_success(handle: h5py.File) -> bool:
+    for name in ("success", "if_success", "value_label_if_success"):
+        if name in handle.attrs:
+            return parse_success(np.asarray(handle.attrs[name]).item())
+    if "reward_label" not in handle:
+        return True  # Legacy early demonstration without reward labels.
+    # Check the original terminal reward before stride aggregation.
+    return bool(np.asarray(handle["reward_label"][-1]).item() >= 0)
+
+
+def _write_positive_episode(folder: str, *, lookahead: int) -> dict:
     path = Path(folder) / "episode.hdf5"
     try:
         with h5py.File(path, "a") as handle:
             length = _episode_length(handle)
+            forced = failure_tail_mask(length, _episode_success(handle), lookahead)
             if "intervention" in handle:
                 del handle["intervention"]
             handle.create_dataset("intervention", data=np.ones((length,), dtype=np.int64))
-            _write_strings(handle, "adv_ind", np.array(["positive"] * length, dtype=object))
+            _write_strings(handle, "adv_ind", np.where(forced, "negative", "positive"))
+            handle.attrs["adv_ind_lookahead"] = lookahead
+            handle.attrs["adv_ind_forced_negative"] = int(forced.sum())
             handle.attrs["intervention_has_takeover"] = False
             handle.attrs["intervention_start_frame"] = 0
-            handle.attrs["adv_ind_source"] = "early_episode_positive"
+            handle.attrs["adv_ind_source"] = "early_failed_tail" if forced.any() else "early_episode_positive"
         return {"path": str(path), "ok": True, "frames": length}
     except Exception as err:
         return {"path": str(path), "ok": False, "error": str(err)}
 
 
-def write_early_positive(folders: list[Path], num_workers: int) -> None:
+def write_early_positive(folders: list[Path], num_workers: int, *, lookahead: int) -> None:
     if not folders:
         return
     print(f"[EARLY] episodes={len(folders)}", flush=True)
@@ -121,7 +138,11 @@ def write_early_positive(folders: list[Path], num_workers: int) -> None:
     frames = 0
     with multiprocessing.Pool(processes=num_workers) as pool:
         for done, result in enumerate(
-            pool.imap_unordered(_write_positive_episode, [str(folder) for folder in folders], chunksize=8),
+            pool.imap_unordered(
+                functools.partial(_write_positive_episode, lookahead=lookahead),
+                [str(folder) for folder in folders],
+                chunksize=8,
+            ),
             start=1,
         ):
             if not result["ok"]:
@@ -141,7 +162,8 @@ def _load_episode(folder: Path, lookahead: int) -> dict | None:
         length = _episode_length(handle)
         if "reward_label" not in handle:
             raise ValueError(f"缺少 reward_label: {path}")
-        reward = np.asarray(handle["reward_label"], dtype=np.float32)
+        success = _episode_success(handle)
+        reward = np.asarray(handle["reward_label"], dtype=np.float32).reshape(-1)
         uses_full_frame_rewards = handle.attrs.get("value_label_method") in FULL_FRAME_REWARD_METHODS
         if "intervention" in handle:
             intervention = np.asarray(handle["intervention"], dtype=np.int64).reshape(-1)
@@ -173,6 +195,8 @@ def _load_episode(folder: Path, lookahead: int) -> dict | None:
         "length": length,
         "kept": kept,
         "reward": reward_kept,
+        "success": success,
+        "lookahead": lookahead,
         "intervention": intervention_kept,
         "needed": np.asarray(sorted(needed), dtype=np.int64),
         "barcodes": barcodes,
@@ -464,51 +488,64 @@ def _launch_ranges(args, ranges: list[tuple[int, int]]) -> None:
         raise SystemExit(f"推理进程失败: {failed}")
 
 
+def _rank_inferred(jobs, frames, values, lookahead, top_percent):
+    """Use the last N kept steps for the mask, and a single ranking across jobs."""
+    maps = [np.full(len(job["kept"]), np.nan, dtype=np.float32) for job in jobs]
+    for (episode, pos), value in zip(frames, values, strict=True):
+        maps[int(episode)][int(pos)] = value
+    scores, humans, tails = [], [], []
+    for job, value_map in zip(jobs, maps, strict=True):
+        if job.get("lookahead", lookahead) != lookahead:
+            raise ValueError("Cached lookahead changed. Rebuild the inference cache before labeling.")
+        if "success" not in job:
+            with h5py.File(job["path"], "r") as handle:
+                job["success"] = _episode_success(handle)
+        human = job["intervention"].astype(bool)
+        adv = episode_advantages(value_map, np.asarray(job["reward"]).reshape(-1), lookahead)
+        # Takeover-only values may be absent from the compact inference cache.
+        adv[human] = 0
+        scores.append(adv)
+        humans.append(human)
+        tails.append(failure_tail_mask(len(human), job["success"], lookahead))
+    if not jobs:
+        return [], None
+    scores = np.concatenate(scores)
+    human = np.concatenate(humans)
+    selected = rank_advantages(scores, human, top_percent, forced_negative=np.concatenate(tails))
+    auto = selected & ~human
+    threshold = float(scores[auto].min()) if auto.any() else None
+    return np.split(selected, np.cumsum([len(a) for a in humans])[:-1]), threshold
+
+
 def _write_inferred_episode(task: tuple[dict, np.ndarray, str]) -> dict:
-    job, values_for_needed, source = task
+    job, positive, source = task
     try:
-        labels = np.array(["none"] * job["length"], dtype=object)
-        kept_labels = np.array(["negative"] * len(job["kept"]), dtype=object)
-        kept_labels[job["intervention"] == 1] = "positive"
-        autonomous = np.flatnonzero(job["intervention"] == 0)
-        value_map = np.full((len(job["kept"]),), np.nan, dtype=np.float32)
-        value_map[job["needed"]] = values_for_needed
-        advantages = []
-        for pos in autonomous.tolist():
-            reward_end = min(pos + job["lookahead"], len(job["kept"]))
-            reward_sum = float(np.sum(job["reward"][pos:reward_end]))
-            future = 0.0 if pos + job["lookahead"] >= len(job["kept"]) else float(value_map[pos + job["lookahead"]])
-            advantage = reward_sum + future - float(value_map[pos])
-            advantages.append(advantage)
-            if advantage >= job["threshold"]:
-                kept_labels[pos] = "positive"
-        labels[job["kept"]] = kept_labels
+        labels = np.full(job["length"], "none", dtype=object)
+        labels[job["kept"]] = np.where(positive, "positive", "negative")
         with h5py.File(job["path"], "a") as handle:
             _write_strings(handle, "adv_ind", labels)
             handle.attrs["adv_ind_source"] = source
             handle.attrs["adv_ind_stride"] = job["stride"]
             handle.attrs["adv_ind_lookahead"] = int(job["lookahead"])
-            handle.attrs["adv_ind_threshold"] = float(job["threshold"])
+            handle.attrs["adv_ind_forced_negative"] = (
+                0 if job["success"] else min(len(positive), job["lookahead"])
+            )
+            handle.attrs["adv_ind_threshold"] = np.nan if job["threshold"] is None else job["threshold"]
         return {
             "ok": True,
-            "positive": int(np.sum(kept_labels == "positive")),
-            "negative": int(np.sum(kept_labels == "negative")),
-            "autonomous": len(advantages),
+            "positive": int(positive.sum()),
+            "negative": int((~positive).sum()),
+            "autonomous": int(np.count_nonzero(job["intervention"] == 0)),
         }
     except Exception as err:
         return {"ok": False, "path": job["path"], "error": str(err)}
 
 
-def write_inferred(jobs: list[dict], frames: np.ndarray, values: np.ndarray, threshold: float, lookahead: int, source: str) -> None:
-    by_episode: list[list[float]] = [[] for _ in jobs]
-    for (episode_index, _), value in zip(frames, values, strict=True):
-        by_episode[int(episode_index)].append(float(value))
-    tasks = []
-    for job, episode_values in zip(jobs, by_episode, strict=True):
-        payload = dict(job)
-        payload["lookahead"] = lookahead
-        payload["threshold"] = threshold
-        tasks.append((payload, np.asarray(episode_values, dtype=np.float32), source))
+def write_inferred(jobs, masks, threshold, lookahead, source):
+    tasks = [
+        (dict(job, lookahead=lookahead, threshold=threshold), mask, source)
+        for job, mask in zip(jobs, masks, strict=True)
+    ]
     positive = negative = failed = 0
     autonomous_count = 0
     with multiprocessing.Pool(processes=8) as pool:
@@ -560,8 +597,10 @@ def run(args) -> None:
             raise RuntimeError(f"找不到可续跑的中间文件: {work_dir}")
         with open(jobs_path, "rb") as handle:
             jobs = pickle.load(handle)
+        if any(job.get("lookahead", args.lookahead) != args.lookahead for job in jobs):
+            raise ValueError("Cached lookahead changed. Rebuild the inference cache before labeling.")
         frames = np.load(frames_path)
-        existing = np.memmap(values_path, dtype=np.float32, mode="r", shape=(len(frames),))
+        existing = np.memmap(values_path, dtype=np.float32, mode="r", shape=(len(frames),)) if len(frames) else np.empty(0)
         spans = _nan_spans(existing)
         done = int(np.isfinite(existing).sum())
         del existing
@@ -574,16 +613,19 @@ def run(args) -> None:
         folders = scan_episode_folders(roots)
         early = [folder for folder in folders if _is_early(folder)]
         infer_folders = [folder for folder in folders if not _is_early(folder)]
-        write_early_positive(early, num_workers=8)
+        write_early_positive(early, num_workers=8, lookahead=args.lookahead)
         print(f"[INDEX] infer_episodes={len(infer_folders)}", flush=True)
         jobs, frames = build_jobs(infer_folders, args.lookahead)
         with open(jobs_path, "wb") as handle:
             pickle.dump(jobs, handle, protocol=pickle.HIGHEST_PROTOCOL)
         np.save(frames_path, frames)
-        values = np.memmap(values_path, dtype=np.float32, mode="w+", shape=(len(frames),))
-        values[:] = np.nan
-        values.flush()
-        del values
+        if len(frames):
+            values = np.memmap(values_path, dtype=np.float32, mode="w+", shape=(len(frames),))
+            values[:] = np.nan
+            values.flush()
+            del values
+        else:
+            values_path.write_bytes(b"")
         print(f"[INDEX] infer_frames={len(frames)}", flush=True)
         num_shards = args.num_shards or _gpu_count()
         if len(frames) == 0:
@@ -593,29 +635,9 @@ def run(args) -> None:
         elif num_shards == 1:
             infer_shard(args, jobs, frames, 0, 1)
 
-    values = np.memmap(values_path, dtype=np.float32, mode="r", shape=(len(frames),))
-    if len(frames) and not np.isfinite(values).all():
-        raise RuntimeError(f"推理结果不完整: nan={int(np.isnan(values).sum())}")
-    advantages = []
-    value_maps = []
-    for job in jobs:
-        value_map = np.full((len(job["kept"]),), np.nan, dtype=np.float32)
-        value_maps.append(value_map)
-    for (episode_index, kept_pos), value in zip(frames, values, strict=True):
-        value_maps[int(episode_index)][int(kept_pos)] = float(value)
-    for job, value_map in zip(jobs, value_maps, strict=True):
-        for pos in np.flatnonzero(job["intervention"] == 0).tolist():
-            reward_end = min(pos + args.lookahead, len(job["kept"]))
-            reward_sum = float(np.sum(job["reward"][pos:reward_end]))
-            future = 0.0 if pos + args.lookahead >= len(job["kept"]) else float(value_map[pos + args.lookahead])
-            advantages.append(reward_sum + future - float(value_map[pos]))
-    if advantages:
-        threshold = float(np.percentile(np.asarray(advantages, dtype=np.float32), 100.0 - args.top_percent))
-    else:
-        threshold = 0.0
-    print(
-        f"[THRESHOLD] top={args.top_percent} threshold={threshold} autonomous={len(advantages)}",
-        flush=True,
-    )
+    values = np.memmap(values_path, dtype=np.float32, mode="r", shape=(len(frames),)) if len(frames) else np.empty(0)
+    if not np.isfinite(values).all():
+        raise RuntimeError(f"Incomplete value inference: {values_path}")
+    masks, threshold = _rank_inferred(jobs, frames, values, args.lookahead, args.top_percent)
     checkpoint_name = args.checkpoint_name or Path(args.checkpoint_dir).name
-    write_inferred(jobs, frames, np.asarray(values), threshold, args.lookahead, f"vlm_{checkpoint_name}")
+    write_inferred(jobs, masks, threshold, args.lookahead, f"vlm_{checkpoint_name}")

@@ -33,11 +33,21 @@ Add the following flags together to the same command.
 
 Lengths are positive integer counts for complete, continuous episodes in input order. They must sum to the frame count. Rewards and the boolean intervention mask each have one element per frame. Never concatenate discontinuous clips into a single episode. The estimator adds rewards up to the lookahead, uses a future value of zero at termination, and subtracts the current value. It never bootstraps across episode boundaries.
 
-`advantages.npy` contains the raw scores. `positive.npy` is a boolean mask. Explicit interventions are always positive. All remaining frames in this run form one pool. The top percentage is rounded to the nearest frame with halves rounded up. Equal scores are resolved by input order. Include the full cohort in a single run when a global ranking is required. Neither the scores nor the source files are modified by ranking.
+## Failed episode tails
+
+The same `--lookahead N` controls both the advantage horizon and the forced-negative interval. For a failed episode of length T, positions from max(0, T − N) through T − 1 are negative even when the raw advantage is high or an intervention occurred. An episode of at most N steps is entirely negative. Successful episodes have no forced-negative interval. Interventions outside failed tails stay positive.
+
+`advantages.npy` contains unmodified raw scores. For `positive.npy`, compute the rounded top-percent quota from all non-intervention frames, then fill that many positions from the remaining non-intervention candidates in descending advantage order. Ties use input order. If there are fewer candidates than slots, select only the candidates. For example, a cohort of 100 non-intervention frames at 30% retains 30 positives when ten frames are excluded and 90 remain eligible. Include the complete cohort in one run for a global ranking.
+
+- Cached RGB inference accepts `--success success.npy` with one explicit success flag per episode, aligned with the lengths. When omitted, a negative terminal RECAP reward signals failure. Supply explicit outcomes for custom rewards.
+- LeRobot labeling reads `success` or `if_success` and otherwise checks the terminal RECAP reward of each rollout. All-intervention demonstrations are skipped unless explicitly marked failed. For v3, the mask follows the frame sequence across file boundaries.
+- HDF5 labeling uses the stored outcome attributes or the original terminal reward before stride aggregation. N counts retained steps. Dropped frames keep their usual placeholder. Rebuild the inference cache after changing the horizon.
+
+These rules change the binary indicator only. Predicted values, rewards, and advantage scores keep their original scale.
 
 ## Tests
 
 ```bash
-python -m pytest scripts/test_value_pipeline.py scripts/test_recap_labels.py \
+python -m pytest scripts/test_failure_tail.py scripts/test_value_pipeline.py scripts/test_recap_labels.py \
   scripts/test_value_multicamera.py scripts/test_value_regularization.py
 ```

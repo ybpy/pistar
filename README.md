@@ -278,6 +278,8 @@ python scripts/label_advantage_from_vlm.py \
   --top_percent 30 \
 ```
 
+For failed episodes, the last N inference steps always receive the negative label. The same lookahead N controls advantage computation and this exclusion. See [failed episode tails](docs/value_pipeline.md#failed-episode-tails) for ranking and intervention precedence.
+
 ## Continue Training PiStar after VLM Labeling
 
 After the VLM completes `adv_ind` labeling, return to the PiStar environment and continue training the next-round policy. The training config must point to the dataset that has already been merged and labeled with `adv_ind`, rather than the initial dataset that only contains demo data.

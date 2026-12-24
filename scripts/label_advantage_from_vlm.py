@@ -1,19 +1,11 @@
 """Use the VLM value function to label advantage indicators for LeRobot datasets.
 
 Pipeline:
-1) Classify each episode by `intervention`: all-1 episodes are demos and are skipped;
-   episodes with any 0 are rollouts and are fully relabeled.
-2) Run VLM value inference for rollout rows and the lookahead endpoint rows
-   needed to compute their N-step advantage.
-3) Convert 201-dim logits -> softmax -> expectation over supports in [-1.0, 0.0].
-4) Compute N-step Advantage per rollout time step:
-   A_t = sum_{k=0}^{N-1} r_{t+k} + V_{t+N} - V_t
-   If t+N >= T, use V_{T-1} and sum rewards until the end.
-5) Compute the percentile threshold over rollout advantages of non-intervention steps.
-6) For rollout rows only:
-   - if `intervention = 1`, set `adv_ind = positive`
-   - if `intervention = 0`, mark the configured top percentage as `positive`, otherwise `negative`
-   Existing labels on rollout rows are overwritten; demo rows are preserved.
+1) Preserve all-intervention demos unless explicitly marked as failures.
+2) Compute N-step advantage in episode order. The bootstrap is zero at termination.
+3) Reserve the rounded global top-percent quota of non-intervention rows.
+4) Exclude the last N rows of each failure from ranking and always label them
+   negative. Elsewhere, interventions are positive. Break ties by input order.
 
 LeRobot Dataset Format:
 - Key columns: intervention, reward_label, image, wrist_image, task_index
@@ -45,7 +37,7 @@ import math
 import multiprocessing
 import sys
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from datasets.features.features import Features, _FEATURE_TYPES
 import numpy as np
@@ -94,6 +86,9 @@ if str(project_root) not in sys.path:
 from openpi.shared import console
 from openpi.shared import progress
 from openpi.training.recap_labels import episode_advantages
+from openpi.training.recap_labels import failure_tail_mask
+from openpi.training.recap_labels import parse_success
+from openpi.training.recap_labels import rank_advantages
 import openpi.transforms as _transforms
 
 
@@ -107,7 +102,12 @@ LOG = logging.getLogger("openpi")
 
 POS_SUFFIX = ". Advantage: positive"
 NEG_SUFFIX = ". Advantage: negative"
+if TYPE_CHECKING:
+    from openpi.models.value_model_config import ValueModelConfig
+
+
 REWARD_COLUMN_CANDIDATES = ("reward_label",)
+OUTCOME_COLUMNS = ("success", "if_success")
 
 
 def _resolve_checkpoint_path(checkpoint_dir: Path, checkpoint_name: str | None) -> Path:
@@ -622,6 +622,7 @@ class PendingLabelRequest:
     pending_positions: np.ndarray
     future_positions: np.ndarray
     step_indices: np.ndarray
+    success: bool
     v3_writes: tuple[tuple[Path, np.ndarray, np.ndarray], ...] = ()
 
 
@@ -661,7 +662,6 @@ def _build_inference_dataset(
     copy_wrist_to_right: bool,
     tasks_map: dict[int, str] | None,
 ):
-    from openpi.models.value_model_config import ValueModelConfig
     import openpi.training.config as _config
     import openpi.training.data_loader as _data_loader
 
@@ -824,11 +824,24 @@ def _resolve_values_for_episode(
 
 
 def _read_parquet_columns(path: Path, columns: list[str]) -> pd.DataFrame:
-    requested = [column for column in columns if column]
-    try:
-        return pd.read_parquet(path, columns=requested)
-    except Exception:
-        return pd.read_parquet(path)
+    import pyarrow.parquet as pq
+
+    names = set(pq.read_schema(path).names)
+    return pd.read_parquet(path, columns=[column for column in columns if column in names])
+
+
+def _episode_outcome(frame: pd.DataFrame) -> bool | None:
+    """Read consistent per-episode flags, including scalar LeRobot list fields."""
+    outcomes = set()
+    for name in OUTCOME_COLUMNS:
+        if name in frame:
+            for value in frame[name].dropna():
+                if isinstance(value, dict):
+                    value = value["scalar"]
+                outcomes.add(parse_success(_as_numpy(value).item()))
+    if len(outcomes) > 1:
+        raise ValueError("Conflicting success flags in a single episode")
+    return next(iter(outcomes), None)
 
 
 def _compute_advantages(values: np.ndarray, reward_labels: np.ndarray, lookahead: int) -> np.ndarray:
@@ -875,6 +888,7 @@ def _build_pending_label_requests(
                     "index",
                     reward_col,
                     *REWARD_COLUMN_CANDIDATES,
+                    *OUTCOME_COLUMNS,
                     human_col,
                 ]
             )
@@ -886,7 +900,8 @@ def _build_pending_label_requests(
         reward_labels = _series_to_scalar_float_array(df[reward_col_name], name=reward_col_name)
         human_mask = _extract_human_mask(df, human_col)
 
-        if np.all(human_mask):
+        outcome = _episode_outcome(df)
+        if np.all(human_mask) and outcome is not False:
             demo_rows += len(df)
             flat_offset += len(df)
             continue
@@ -907,6 +922,7 @@ def _build_pending_label_requests(
                 parquet_path=parquet_path,
                 episode_id=episode_id,
                 reward_labels=reward_labels,
+                success=outcome if outcome is not None else bool(reward_labels[-1] >= 0),
                 human_mask=human_mask,
                 pending_positions=pending_positions,
                 future_positions=future_positions,
@@ -923,7 +939,7 @@ def _build_v3_label_requests(parquet_files, *, reward_col, human_col, lookahead)
     grouped = {}
     totals = 0
     columns = list(dict.fromkeys(["episode_index", "frame_index", "index", reward_col,
-                                  *REWARD_COLUMN_CANDIDATES, human_col]))
+                                  *REWARD_COLUMN_CANDIDATES, *OUTCOME_COLUMNS, human_col]))
     for path in parquet_files:
         frame = _read_parquet_columns(path, columns)
         if not {"episode_index", "frame_index", "index"} <= set(frame.columns):
@@ -944,10 +960,12 @@ def _build_v3_label_requests(parquet_files, *, reward_col, human_col, lookahead)
         if not np.array_equal(step_indices, np.arange(len(episode))):
             raise ValueError(f"Episode {episode_id}: frame_index must be contiguous")
         human = _extract_human_mask(episode, human_col)
-        if np.all(human):
+        outcome = _episode_outcome(episode)
+        if np.all(human) and outcome is not False:
             demos += len(episode)
             continue
         column = _select_reward_column(episode, reward_col)
+        rewards = _series_to_scalar_float_array(episode[column], name=column)
         positions = np.arange(len(episode), dtype=np.int64)
         destination = np.empty(len(episode), dtype=np.int64)
         destination[order] = positions
@@ -957,7 +975,8 @@ def _build_v3_label_requests(parquet_files, *, reward_col, human_col, lookahead)
             offset += len(part)
         requests.append(PendingLabelRequest(
             parquet_path=shards[0][0], episode_id=episode_id,
-            reward_labels=_series_to_scalar_float_array(episode[column], name=column),
+            reward_labels=rewards,
+            success=outcome if outcome is not None else bool(rewards[-1] >= 0),
             human_mask=human, pending_positions=positions,
             future_positions=np.minimum(positions + lookahead, len(positions) - 1),
             step_indices=step_indices, v3_writes=tuple(writes),
@@ -965,6 +984,28 @@ def _build_v3_label_requests(parquet_files, *, reward_col, human_col, lookahead)
         selected.extend(_resolve_dataset_row_indices(episode, 0).tolist())
         rollouts += len(episode)
     return requests, sorted(selected), totals, demos, rollouts
+
+
+def _rank_rollouts(requests, cache, lookahead, top_percent):
+    """Score full episodes, then rank all requested frames together."""
+    scores, human, excluded = [], [], []
+    for request in tqdm(requests, desc="计算待更新优势"):
+        values = np.asarray([
+            _lookup_inferred_value(cache, episode_id=request.episode_id, step_index=int(step))
+            for step in request.step_indices
+        ], dtype=np.float32)
+        positions = request.pending_positions
+        scores.append(_compute_advantages(values, request.reward_labels, lookahead)[positions])
+        human.append(request.human_mask[positions])
+        excluded.append(failure_tail_mask(len(values), request.success, lookahead)[positions])
+    if not scores:
+        return []
+    forced_negative = np.concatenate(excluded)
+    positive = rank_advantages(
+        np.concatenate(scores), np.concatenate(human), top_percent, forced_negative=forced_negative
+    )
+    LOG.info("Excluded %d failed-tail frames (lookahead=%d)", forced_negative.sum(), lookahead)
+    return np.split(positive, np.cumsum([len(a) for a in scores])[:-1])
 
 
 def _write_v3_advantage(path, column, updates):
@@ -1043,6 +1084,8 @@ def main() -> None:
     parser.add_argument("--resume", action="store_true", help="沿用已有 values.dat，只补未完成的帧并写 adv_ind")
     parser.add_argument("--work_dir", type=str, default="/tmp/adv_ind_hdf5", help="HDF5 推理中间文件目录")
     args = parser.parse_args()
+    if args.lookahead < 1:
+        parser.error("--lookahead must be positive")
     if not 0.0 < args.top_percent <= 100.0:
         parser.error("--top_percent must be in (0, 100]")
 
@@ -1182,44 +1225,7 @@ def main() -> None:
         seed=args.seed,
     )
 
-    advs_autonomous: list[np.ndarray] = []
-    advantage_cache: dict[int, np.ndarray] = {}
-
-    pbar = tqdm(
-        pending_requests,
-        desc="计算待更新优势",
-        bar_format="{l_bar}{bar}| {n_fmt}/{total_fmt} [{elapsed}<{remaining}, {rate_fmt}]",
-    )
-    progress.sync_pbar_color(pbar)
-    for request in pbar:
-        progress.sync_pbar_color(pbar)
-        advantages = np.zeros((len(request.pending_positions),), dtype=np.float32)
-
-        for i, row_pos in enumerate(request.pending_positions):
-            row_pos = int(row_pos)
-            reward_end = min(row_pos + args.lookahead, len(request.reward_labels))
-            reward_sum = float(np.sum(request.reward_labels[row_pos:reward_end]))
-            current_value = _lookup_inferred_value(
-                value_cache,
-                episode_id=request.episode_id,
-                step_index=int(request.step_indices[row_pos]),
-            )
-            if row_pos + args.lookahead < len(request.reward_labels):
-                future_pos = int(request.future_positions[i])
-                future_value = _lookup_inferred_value(
-                    value_cache,
-                    episode_id=request.episode_id,
-                    step_index=int(request.step_indices[future_pos]),
-                )
-            else:
-                future_value = 0.0
-            advantages[i] = reward_sum + future_value - current_value
-
-        advantage_cache[request.episode_id] = advantages
-
-        autonomous_mask = ~request.human_mask[request.pending_positions]
-        if np.any(autonomous_mask):
-            advs_autonomous.append(advantages[autonomous_mask])
+    positive_by_episode = _rank_rollouts(pending_requests, value_cache, args.lookahead, args.top_percent)
 
     if len(value_cache.flat_values) != len(selected_dataset_indices):
         LOG.warning(
@@ -1227,32 +1233,6 @@ def main() -> None:
                 f"value 推理总数与目标帧数不完全一致: values={len(value_cache.flat_values)}, target_frames={len(selected_dataset_indices)}"
             )
         )
-
-    threshold: float | None = None
-    total_pending = sum(len(request.pending_positions) for request in pending_requests)
-    total_human = sum(int(np.sum(request.human_mask[request.pending_positions])) for request in pending_requests)
-    total_autonomous = total_pending - total_human
-    LOG.info(
-        "待更新 rollout 拆分: intervention=%d, non-intervention=%d",
-        total_human,
-        total_autonomous,
-    )
-    if advs_autonomous:
-        all_autonomous = np.concatenate(advs_autonomous, axis=0)
-        threshold_percentile = 100.0 - args.top_percent
-        threshold = float(np.percentile(all_autonomous, threshold_percentile))
-        selected_autonomous = int(np.sum(all_autonomous >= threshold))
-        LOG.info(
-            "Advantage threshold for top %.2f%% rollout non-intervention samples "
-            "(percentile=%.2f): %.6f (selected=%d/%d)",
-            args.top_percent,
-            threshold_percentile,
-            threshold,
-            selected_autonomous,
-            len(all_autonomous),
-        )
-    else:
-        LOG.info("待更新样本中没有 intervention=0 的帧，跳过 top %.2f%% 阈值计算", args.top_percent)
 
     pbar = tqdm(
         pending_requests,
@@ -1263,14 +1243,8 @@ def main() -> None:
     updated_positive = 0
     updated_negative = 0
     v3_updates: dict[Path, list[tuple[int, str]]] = {}
-    for request in pbar:
+    for request, positive_mask in zip(pbar, positive_by_episode, strict=True):
         progress.sync_pbar_color(pbar)
-        pending_human_mask = request.human_mask[request.pending_positions]
-        pending_advantages = advantage_cache[request.episode_id]
-        positive_mask = pending_human_mask.copy()
-        if threshold is not None:
-            positive_mask |= (~pending_human_mask) & (pending_advantages >= threshold)
-
         updated_positive += int(np.sum(positive_mask))
         updated_negative += len(positive_mask) - int(np.sum(positive_mask))
 
