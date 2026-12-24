@@ -14,9 +14,15 @@
 
 """Base layers."""
 
+import contextvars
+
 from flax import linen as nn
 import jax
 import jax.numpy as jnp
+
+
+# Value prediction sets this only while tracing the Gemma backbone.
+value_bf16_matmul = contextvars.ContextVar("value_bf16_matmul", default=False)
 
 
 class Einsum(nn.Module):
@@ -35,6 +41,11 @@ class Einsum(nn.Module):
         self.shape,
         self.dtype if self.dtype is not None else None,
     )
+    if value_bf16_matmul.get():
+      return jnp.einsum(
+          eqn, x.astype(jnp.bfloat16), w.astype(jnp.bfloat16),
+          preferred_element_type=jnp.float32,
+      )
     return jnp.einsum(eqn, x, w)
 
 

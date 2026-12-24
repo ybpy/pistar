@@ -93,6 +93,7 @@ if str(project_root) not in sys.path:
 
 from openpi.shared import console
 from openpi.shared import progress
+from openpi.training.recap_labels import episode_advantages
 import openpi.transforms as _transforms
 
 
@@ -831,17 +832,7 @@ def _read_parquet_columns(path: Path, columns: list[str]) -> pd.DataFrame:
 
 
 def _compute_advantages(values: np.ndarray, reward_labels: np.ndarray, lookahead: int) -> np.ndarray:
-    T = len(values)
-    advantages = np.zeros((T,), dtype=np.float32)
-    for t in range(T):
-        if t + lookahead < T:
-            reward_sum = float(np.sum(reward_labels[t : t + lookahead]))
-            future_value = float(values[t + lookahead])
-        else:
-            reward_sum = float(np.sum(reward_labels[t:]))
-            future_value = 0.0
-        advantages[t] = reward_sum + future_value - float(values[t])
-    return advantages
+    return episode_advantages(values, reward_labels, lookahead)
 
 
 def _lookup_inferred_value(cache: InferredValueCache, *, episode_id: int, step_index: int) -> float:

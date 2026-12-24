@@ -43,8 +43,15 @@ class ValueModelConfig(_model.BaseModelConfig):
     vocab_size: int = 262144  # 将在 __post_init__ 中覆盖  
     max_token_len: int = 256  # 将在 __post_init__ 中覆盖
 
+    # Opt in per process, or specify the mode on this config.
+    speed_mode: Literal["orig", "fast", "mixed"] = dataclasses.field(
+        default_factory=lambda: os.getenv("PISTAR_VALUE_MODE", "orig")
+    )
+
     def __post_init__(self):
         """在初始化后设置 Gemma 相关配置"""
+        if self.speed_mode not in ("orig", "fast", "mixed"):
+            raise ValueError(f"Unsupported value-model speed mode: {self.speed_mode}")
         if not 0.0 <= self.dropout_rate < 1.0:
             raise ValueError("dropout_rate must be in [0, 1)")
         from openpi.shared.value_cameras import normalize_camera_names

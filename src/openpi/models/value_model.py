@@ -16,7 +16,7 @@ gemma_path = os.path.join(os.path.dirname(__file__), '../../../gemma')
 sys.path.insert(0, gemma_path)
 from gemma.gm.nn._gemma import Gemma3_270M
 from gemma.gm.nn._modules import Embedder
-from gemma.gm.nn import _transformer
+from gemma.gm.nn import _transformer, _layers
 import openpi.models.siglip as _siglip
 from openpi.shared import array_typing as at
 
@@ -245,17 +245,27 @@ class ValueModel(nnx.Module):
         canonical = ("base_0_rgb", "wrist_0_rgb", "left_wrist_0_rgb", "right_wrist_0_rgb")
         names = [name for name in canonical if name in obs.images]
         names.extend(name for name in obs.images if name not in canonical)
-        for name in names:
-            image_tokens, _ = self.img(obs.images[name], train=False)
-            image_tokens = self.img_projection(image_tokens)
-            image_tokens_list.append(image_tokens)
-            image_mask_list.append(
-                einops.repeat(
-                    obs.image_masks[name],
-                    "b -> b s",
-                    s=image_tokens.shape[1],
-                )
-            )
+        # Fold the camera axis into the local batch, preserving frame and view order.
+        speed_mode = getattr(self.config, "speed_mode", "orig")
+        ordered = [obs.images[k] for k in names]
+        if (
+            speed_mode != "orig"
+            and len(ordered) > 1
+            and all(a.shape == ordered[0].shape and a.dtype == ordered[0].dtype for a in ordered)
+        ):
+            b, h, w, c = ordered[0].shape
+            packed = jnp.stack(ordered, axis=1).reshape(b * len(names), h, w, c)
+            encoded, _ = self.img(packed, train=False)
+            tokens = self.img_projection(encoded)
+            count, width = tokens.shape[1:]
+            image_tokens_list.append(tokens.reshape(b, len(names) * count, width))
+            masks = jnp.stack([obs.image_masks[k] for k in names], axis=1)
+            image_mask_list.append(jnp.repeat(masks, count, axis=1))
+        else:
+            for name in names:
+                feats, _ = self.img(obs.images[name], train=False)
+                image_tokens_list.append(self.img_projection(feats))
+                image_mask_list.append(jnp.repeat(obs.image_masks[name][:, None], feats.shape[1], axis=1))
 
         # 拼接所有图像特征
         all_image_tokens = jnp.concatenate(image_tokens_list, axis=1) if image_tokens_list else None
@@ -337,7 +347,11 @@ class ValueModel(nnx.Module):
         # 【关键修改】启用 Backbone (Deep Fusion)
         # 将融合后的 tokens 送入 Gemma Transformer Block 进行 18 层推理
         # 使用 self.llm (即 GemmaBlockRunner) 运行 Backbone
-        tokens = self.llm(embeddings=tokens, mask=input_mask)
+        token = _layers.value_bf16_matmul.set(speed_mode == "mixed")
+        try:
+            tokens = self.llm(embeddings=tokens, mask=input_mask)
+        finally:
+            _layers.value_bf16_matmul.reset(token)
 
         return tokens, input_mask, ar_mask
 

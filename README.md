@@ -220,6 +220,8 @@ The merged dataset will be used for VLM value training, VLM advantage labeling, 
 
 ## VLM Training and Advantage Labeling
 
+See [accelerated value inference](docs/value_pipeline.md) for optional mixed precision, multi-device RGB cache inference and deterministic advantage ranking.
+
 For local LeRobot data, PiStar selects the reader using codebase_version in meta/info.json.
 Both v2.1 episode files and v3.0 shared Parquet/MP4 shards support value and reward labels,
 VLM training, advantage labeling, and policy loading. The merge command accepts

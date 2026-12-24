@@ -74,7 +74,8 @@ def test_camera_metadata_roundtrip_and_conflicting_resume(tmp_path):
     assert resolve_camera_names(checkpoint=tmp_path/'legacy'/'step_1')==('head','left')
 
 
-def test_masked_camera_does_not_change_cross_attention_or_value_gradient(monkeypatch):
+@pytest.mark.parametrize("speed_mode", [None, "fast", "mixed"])
+def test_masked_camera_does_not_change_cross_attention_or_value_gradient(monkeypatch, speed_mode):
     # Exercise the actual fusion path using tiny backbones, without loading model weights.
     import openpi.models.value_model as module
     class FakeEmbedder:
@@ -91,6 +92,8 @@ def test_masked_camera_does_not_change_cross_attention_or_value_gradient(monkeyp
         def __init__(self):
             import types
             self.config=types.SimpleNamespace(vocab_size=16,embed_dim=8)
+            if speed_mode is not None:
+                self.config.speed_mode = speed_mode
             self.img=Images();self.img_projection=nnx.Linear(3,8,rngs=nnx.Rngs(1));self.llm=LLM()
             self.cross_attn_norm=nnx.LayerNorm(8,rngs=nnx.Rngs(2))
             self.cross_attention=nnx.MultiHeadAttention(num_heads=2,in_features=8,decode=False,rngs=nnx.Rngs(3))

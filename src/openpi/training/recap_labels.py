@@ -106,3 +106,41 @@ def add_normalization_args(parser) -> None:
                       help=f"Raw failure penalty as a multiple of Tmax (default: {DEFAULT_FAILURE_COST_RATIO:g} in both modes)")
     cost.add_argument("--failure-cost", type=float,
                       help="Override the raw failure penalty in steps")
+
+
+def episode_advantages(values: np.ndarray, rewards: np.ndarray, lookahead: int) -> np.ndarray:
+    """Compute one continuous episode, using zero bootstrap at the actual end."""
+    values = np.asarray(values)
+    rewards = np.asarray(rewards)
+    if values.ndim != 1 or rewards.shape != values.shape or lookahead < 1:
+        raise ValueError("Expected equal 1-D arrays and positive lookahead")
+    out = np.empty(len(values), dtype=np.float32)
+    count = max(len(values) - lookahead, 0)
+    if count:
+        windows = np.lib.stride_tricks.sliding_window_view(rewards, lookahead)
+        costs = windows[:count].sum(axis=1).astype(np.float64)
+        out[:count] = costs + values[lookahead:] - values[:count]
+    # Preserve the original float reduction length and order for short tails.
+    for start in range(count, len(values)):
+        out[start] = float(np.sum(rewards[start:])) - float(values[start])
+    return out
+
+
+def rank_advantages(scores: np.ndarray, intervention: np.ndarray, top_percent: float = 30.0) -> np.ndarray:
+    """Keep every intervention and an exact rounded top share of all other frames.
+
+    Pass the entire cohort in a stable recording/frame order. Equal scores are
+    resolved by input order, including ties at the cutoff.
+    """
+    scores = np.asarray(scores)
+    intervention = np.asarray(intervention)
+    if scores.ndim != 1 or intervention.shape != scores.shape or intervention.dtype != np.bool_:
+        raise ValueError("Expected scores and a matching boolean intervention vector")
+    if not np.isfinite(scores).all() or not 0 <= top_percent <= 100:
+        raise ValueError("Expected finite scores and a percentage between 0 and 100")
+    pool = np.flatnonzero(~intervention)
+    take = math.floor(len(pool) * top_percent / 100 + 0.5)
+    ranked = np.argsort(-scores[pool].astype(np.float64), kind="stable")
+    positive = intervention.copy()
+    positive[pool[ranked[:take]]] = True
+    return positive
